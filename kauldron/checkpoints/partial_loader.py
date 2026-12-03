@@ -27,6 +27,7 @@ from absl import logging
 from etils import epath
 from etils import epy
 import flax
+import jax
 from kauldron import kontext
 from kauldron.checkpoints import checkpoint_items
 from kauldron.checkpoints import checkpointer
@@ -242,6 +243,10 @@ class _PartialRestoreCheckpointItem(checkpoint_items.CheckpointItem):
   ignore_model_keys: tuple[str, ...] = ()
   ignore_restored_keys: tuple[str, ...] = ()
 
+  @property
+  def _should_use_placeholders(self) -> bool:
+    return bool(self.ignore_model_keys or self.ignore_restored_keys)
+
   def __kd_ocp_handlers__(self) -> ocp.CheckpointHandler:
     return standard_checkpoint_handler.StandardCheckpointHandler()
 
@@ -254,11 +259,30 @@ class _PartialRestoreCheckpointItem(checkpoint_items.CheckpointItem):
     for new_path, _ in self.new_to_old.items():
       sub_state[new_path] = kontext.get_by_path(self.state, new_path)
     return standard_checkpoint_handler.StandardRestoreArgs(
-        sub_state, transform_fn=self._transform_fn
+        sub_state,
+        transform_fn=self._transform_fn,
+        allow_placeholders=self._should_use_placeholders,
     )
 
   def __kd_ocp_restore_post__(self, partial_restore: Any):
     """Post-processing after `ocp.CheckpointManager.restore(args=)`."""
+    if self._should_use_placeholders or isinstance(
+        partial_restore, standard_checkpoint_handler.PartsOf
+    ):
+      orig_sub_state = {
+          new_path: kontext.get_by_path(self.state, new_path)
+          for new_path in self.new_to_old
+      }
+      if not isinstance(partial_restore, standard_checkpoint_handler.PartsOf):
+        partial_restore = standard_checkpoint_handler.PartsOf(
+            orig_sub_state, partial_restore
+        )
+      partial_restore = (
+          standard_checkpoint_handler.PartsOf.from_structure(orig_sub_state)
+          .overlay(partial_restore)
+          .full_structure
+      )
+
     # Mutate the state to overwrite the sub-tree with the partially restored
     # checkpoint.
 
@@ -281,9 +305,17 @@ class _PartialRestoreCheckpointItem(checkpoint_items.CheckpointItem):
     sub_state = {}
 
     for new_path, old_path in self.new_to_old.items():
+      target = kontext.get_by_path(self.state, new_path)
+      if self._should_use_placeholders:
+        # Use placeholders so eval_fragments skips live FSDP arrays;
+        # __kd_ocp_restore_post__ overlays original `state` leaves for
+        # ignored keys.
+        target = jax.tree.map(
+            lambda _: standard_checkpoint_handler.PLACEHOLDER, target
+        )
       # Reconcile structure: handle extra/missing keys within the sub-tree
       sub_state[new_path] = _reconcile_sub_state(
-          target=kontext.get_by_path(self.state, new_path),
+          target=target,
           restored_val=kontext.get_by_path(restored, old_path),
           new_path=new_path,
           ignore_restored_keys=self.ignore_restored_keys,
@@ -322,27 +354,40 @@ def _reconcile_sub_state(
   target = ocp.utils.serialize_tree(target, keep_empty_nodes=True)
 
   restored_flat = kontext.flatten_with_path(restored_val)
+  target_flat = kontext.flatten_with_path(target)
 
-  for k, v in restored_flat.items():
-    if any(_pattern_match(k, pattern) for pattern in ignore_restored_keys):
-      logging.info(
-          'Ignoring extra key in restored checkpoint: %s.%s', new_path, k
-      )
-      continue
-    try:
-      kontext.get_by_path(target, k)  # to check that the key exists
-      kontext.set_by_path(target, k, v)
-    except KeyError as e:
+  if '' in restored_flat:
+    if any(_pattern_match('', pattern) for pattern in ignore_restored_keys):
+      logging.info('Ignoring extra key in restored checkpoint: %s', new_path)
+      if '' in target_flat:
+        return target
+    elif '' in target_flat:
+      return restored_val
+    else:
       raise ValueError(
-          f"Unexpected key in restored checkpoint: {k}. If you don't want to"
-          ' load this key, please use a matching pattern in the'
+          f"Unexpected key in restored checkpoint: {new_path}. If you don't"
+          ' want to load this key, please use a matching pattern in the'
           ' `ignore_restored_keys` argument.'
-      ) from e
+      )
+  else:
+    for k, v in restored_flat.items():
+      if any(_pattern_match(k, pattern) for pattern in ignore_restored_keys):
+        logging.info(
+            'Ignoring extra key in restored checkpoint: %s.%s', new_path, k
+        )
+        continue
+      try:
+        kontext.get_by_path(target, k)  # to check that the key exists
+        kontext.set_by_path(target, k, v)
+      except KeyError as e:
+        raise ValueError(
+            f"Unexpected key in restored checkpoint: {k}. If you don't want to"
+            ' load this key, please use a matching pattern in the'
+            ' `ignore_restored_keys` argument.'
+        ) from e
 
   # now check that all keys that were not loaded are in ignore_model_keys
-  missing_keys = set(kontext.flatten_with_path(target).keys()) - set(
-      kontext.flatten_with_path(restored_val).keys()
-  )
+  missing_keys = set(target_flat.keys()) - set(restored_flat.keys())
   for key in missing_keys:
     if any(_pattern_match(key, pattern) for pattern in ignore_model_keys):
       logging.info(
