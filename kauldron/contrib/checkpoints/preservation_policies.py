@@ -56,9 +56,9 @@ class ExpStep(PreservationPolicy):
     _log_preservation_decision(
         f"ExpStep (min_interval={self.interval}, base={self.base})",
         checkpoints,
-        result,
+        result,  # pyrefly: ignore[bad-argument-type]
     )
-    return result
+    return result  # pyrefly: ignore[bad-return]
 
 
 def keep_best_n(
