@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
+import enum
 import functools
+import inspect
 import itertools
 import os
 import sys
@@ -236,3 +239,166 @@ def filter_traceback(tb: types.TracebackType) -> None:
     if '/kauldron/konfig/' in tb.tb_frame.f_code.co_filename:
       tb.tb_frame.f_locals['__tracebackhide__'] = True
     tb = tb.tb_next  # pyrefly: ignore[bad-assignment]
+
+
+def _is_castable_primitive(value: Any) -> bool:
+  """Returns True for raw `str`/`int` values eligible for Enum casting."""
+  # Exclude Enum (which may inherit from str/int) and bool (which subclasses
+  # int) so foreign enums and booleans are not coerced.
+  return not isinstance(value, (enum.Enum, bool)) and isinstance(
+      value, (str, int)
+  )
+
+
+def maybe_cast_enum_value(enum_type: Any, value: Any) -> Any:
+  """Casts a compatible primitive `str`/`int` value to `enum_type`."""
+  if not _is_castable_primitive(value):
+    return value
+  if not (isinstance(enum_type, type) and issubclass(enum_type, enum.Enum)):
+    return value
+  if (issubclass(enum_type, str) and isinstance(value, str)) or (
+      issubclass(enum_type, int) and isinstance(value, int)
+  ):
+    return enum_type(value)
+  return value
+
+
+def _extract_enum_type(
+    annotation: Any, prim_type: type[str | int]
+) -> type[enum.Enum] | None:
+  """Extracts a unique compatible `Enum` from `T`, `T | None`, or `Annotated`."""
+  if typing.get_origin(annotation) is typing.Annotated:
+    annotation = typing.get_args(annotation)[0]
+  if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+    members = typing.get_args(annotation)
+  else:
+    members = (annotation,)
+
+  enum_types: list[type[enum.Enum]] = []
+  for member in members:
+    if member is types.NoneType:
+      continue
+    if (
+        member in (Any, object, prim_type)
+        or (prim_type is int and member in (float, complex))
+        or typing.get_origin(member) is typing.Literal
+    ):
+      return None
+    if (
+        isinstance(member, type)
+        and issubclass(member, enum.Enum)
+        and issubclass(member, prim_type)
+    ):
+      enum_types.append(member)
+  return enum_types[0] if len(enum_types) == 1 else None
+
+
+def _get_type_hints_safe(constructor: Any) -> Mapping[str, Any]:
+  """Resolves parameter type hints for `constructor`, or `{}` on failure."""
+  while isinstance(constructor, functools.partial):
+    constructor = constructor.func
+  target = (
+      constructor.__init__ if isinstance(constructor, type) else constructor
+  )
+  # Evaluating stringified or TYPE_CHECKING forward references can fail.
+  try:
+    return typing.get_type_hints(target)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return {}
+
+
+def _cast_param_value(
+    param: inspect.Parameter,
+    value: Any,
+    type_hints: Mapping[str, Any],
+) -> Any:
+  """Casts `value` against `param`'s type hint or Enum default."""
+  if not _is_castable_primitive(value):
+    return value
+  prim_type = str if isinstance(value, str) else int
+  annotation = type_hints.get(param.name, param.annotation)
+  if annotation is not inspect.Parameter.empty and not isinstance(
+      annotation, str
+  ):
+    target_enum = _extract_enum_type(annotation, prim_type)
+    return maybe_cast_enum_value(target_enum, value) if target_enum else value
+  if isinstance(param.default, enum.Enum):
+    return maybe_cast_enum_value(type(param.default), value)
+  return value
+
+
+def cast_enum_args_and_kwargs(
+    constructor: Any,
+    args: Sequence[Any],
+    kwargs: Mapping[str, Any],
+    *,
+    exclude_fields: Collection[str] = (),
+) -> tuple[Sequence[Any], Mapping[str, Any]]:
+  """Casts compatible `str`/`int` constructor arguments to `Enum` parameters."""
+  has_pos = any(_is_castable_primitive(v) for v in args)
+  has_kw = any(
+      k not in exclude_fields and _is_castable_primitive(v)
+      for k, v in kwargs.items()
+  )
+  if not has_pos and not has_kw:
+    return args, kwargs
+
+  if constructor is functools.partial and args:
+    func, *partial_args = args
+    target_exclude = frozenset(exclude_fields) | frozenset(
+        getattr(func, '__konfig_resolve_exclude_fields__', ())
+    )
+    bound_args, bound_kwargs = cast_enum_args_and_kwargs(
+        func, partial_args, kwargs, exclude_fields=target_exclude
+    )
+    return [func, *bound_args], bound_kwargs
+
+  try:
+    sig = inspect.signature(constructor)
+  except (ValueError, TypeError):
+    return args, kwargs
+
+  type_hints = _get_type_hints_safe(constructor)
+  new_args = args
+  if has_pos:
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    new_args = [
+        _cast_param_value(pos_params[i], v, type_hints)
+        if i < len(pos_params) and pos_params[i].name not in exclude_fields
+        else v
+        for i, v in enumerate(args)
+    ]
+
+  new_kwargs = kwargs
+  if has_kw:
+    new_kwargs = dict(kwargs)
+    for key, val in kwargs.items():
+      if key in exclude_fields:
+        continue
+      param = sig.parameters.get(key)
+      if param is not None and param.kind in (
+          inspect.Parameter.POSITIONAL_OR_KEYWORD,
+          inspect.Parameter.KEYWORD_ONLY,
+      ):
+        new_kwargs[key] = _cast_param_value(param, val, type_hints)
+  return new_args, new_kwargs
+
+
+def cast_enum_kwargs(
+    constructor: Any,
+    kwargs: Mapping[str, Any],
+    *,
+    exclude_fields: Collection[str] = (),
+) -> Mapping[str, Any]:
+  """Casts compatible `str`/`int` keyword arguments to `Enum` parameters."""
+  _, new_kwargs = cast_enum_args_and_kwargs(
+      constructor, (), kwargs, exclude_fields=exclude_fields
+  )
+  return new_kwargs

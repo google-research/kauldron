@@ -25,6 +25,7 @@ from kauldron import konfig
 from kauldron import kontext
 from kauldron.konfig import configdict_base
 from kauldron.konfig import py_flag_utils
+from kauldron.konfig import utils
 
 
 class AutoNestedConfigDict(configdict_base.ConfigDict):
@@ -113,6 +114,7 @@ class ModuleConfigDict(AutoNestedConfigDict):
 
       # apply overrides
       class_args.update(self.__args__)
+      class_args = utils.cast_enum_kwargs(self.module.ConfigArgs, class_args)
       args = self.module.ConfigArgs(**class_args)
       return args
     else:
@@ -139,6 +141,12 @@ class ModuleConfigDict(AutoNestedConfigDict):
         msg += f" with args {self.config_args}"
       msg += ".\n\n"
       epy.reraise(e, prefix=msg)
+
+    if config is None:
+      raise ValueError(
+          f"{self.module.__name__}.get_config() returned None; did you forget"
+          " a `return` statement?"
+      )
 
     # merge with cfg overrides which are stored in root of self.
     _apply_overrides(config, overrides=self.as_flat_dict())
