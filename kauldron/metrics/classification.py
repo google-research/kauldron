@@ -113,6 +113,7 @@ class BinaryAccuracy(base.Metric):
 
   logits: kontext.Key = kontext.REQUIRED  # e.g. "preds.logits"
   labels: kontext.Key = kontext.REQUIRED  # e.g. "batch.label"
+  mask: Optional[kontext.Key] = None
 
   @flax.struct.dataclass
   class State(base_state.AverageState):  # pyrefly: ignore[bad-override]
@@ -124,9 +125,9 @@ class BinaryAccuracy(base.Metric):
       logits: Float["*any"],
       labels: Int["*any"],
       mask: Optional[Bool["*#any"] | Float["*#any"]] = None,
-  ):
-    correct = (logits > 0) == labels
-    return self.State.from_values(values=correct, mask=mask)
+  ) -> BinaryAccuracy.State:
+    correct = jnp.asarray((logits > 0) == labels, dtype=jnp.float32)
+    return self.State.from_values(values=correct, mask=mask)  # pyrefly: ignore[bad-return]
 
 
 @dataclasses.dataclass(kw_only=True, frozen=True, eq=True)
