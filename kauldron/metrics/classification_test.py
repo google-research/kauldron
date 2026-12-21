@@ -47,3 +47,30 @@ def test_roc():
     s3.merge(s0)
   with pytest.raises(ValueError, match='from different metrics'):
     s0.merge(s3)
+
+
+def test_binary_accuracy_mask_and_dtype():
+  metric = metrics.BinaryAccuracy(
+      logits='preds.logits',
+      labels='batch.label',
+      mask='batch.mask',
+  )
+  context = {
+      'preds': {'logits': jnp.asarray([1.0, -1.0, 1.0])},
+      'batch': {
+          'label': jnp.asarray([1, 1, 0], dtype=jnp.int32),
+          'mask': jnp.asarray([True, False, True]),
+      },
+  }
+  state = metric.get_state_from_context(context)
+  assert state.total.dtype == jnp.float32
+  assert state.count.dtype == jnp.float32
+  np.testing.assert_allclose(state.compute(), 0.5)
+
+  unmasked_metric = metrics.BinaryAccuracy(
+      logits='preds.logits',
+      labels='batch.label',
+  )
+  unmasked_state = unmasked_metric.get_state_from_context(context)
+  assert unmasked_state.total.dtype == jnp.float32
+  np.testing.assert_allclose(unmasked_state.compute(), 1.0 / 3.0)
