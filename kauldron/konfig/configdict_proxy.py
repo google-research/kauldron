@@ -269,6 +269,9 @@ class _ConstructorResolver(_ConfigDictVisitor):
     }
     args = [kwargs.pop(str(i)) for i in range(num_args(kwargs))]
     try:
+      args, kwargs = utils.cast_enum_args_and_kwargs(
+          constructor, args, kwargs, exclude_fields=exclude_fields
+      )
       obj = constructor(*args, **kwargs)
     except Exception as e:  # pylint: disable=broad-exception-caught
       # konfig.resolve also accepts plain dicts
