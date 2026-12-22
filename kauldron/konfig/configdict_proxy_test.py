@@ -14,10 +14,13 @@
 
 """Tests for configdict_proxy."""
 
+import dataclasses
+import enum
 import functools
 import json
 import pathlib
 import types
+from typing import Annotated, Literal
 from unittest import mock
 
 from etils import epy
@@ -242,3 +245,153 @@ def test_configdict_not_freeze():
 def test_resolve_plain_dict_no_frame_crash():
   with pytest.raises(TypeError):
     konfig.resolve({"__qualname__": "builtins:int", "bad_kwarg": "x"})
+
+
+class _TestMode(enum.StrEnum):
+  FOO = "foo"
+  BAR = "bar"
+
+
+class _OtherMode(enum.StrEnum):
+  FOO = "foo"
+  BAZ = "baz"
+
+
+class _TestLevel(enum.IntEnum):
+  LOW = 1
+  HIGH = 2
+
+
+class _PlainEnum(enum.Enum):
+  ALPHA = "alpha"
+
+
+@dataclasses.dataclass(frozen=True)
+class _EnumHolder:
+  mode: _TestMode = _TestMode.FOO
+  opt_mode: _TestMode | None = None
+  annotated_mode: Annotated[_TestMode, "meta"] = _TestMode.FOO
+  level: _TestLevel = _TestLevel.LOW
+  mode_or_str: _TestMode | str = _TestMode.FOO
+  mode_or_literal: _TestMode | Literal["auto"] = _TestMode.FOO
+  level_or_float: _TestLevel | float = _TestLevel.LOW
+  ambiguous: _TestMode | _OtherMode = _TestMode.FOO
+  plain: _PlainEnum = _PlainEnum.ALPHA
+  excluded: _TestMode = _TestMode.FOO
+
+  __konfig_resolve_exclude_fields__ = ("excluded",)
+
+
+def _fn_with_default_only(mode=_TestMode.FOO, level=_TestLevel.LOW):
+  return mode, level
+
+
+def _fn_posonly_and_kwargs(mode: _TestMode, /, **kwargs):
+  return mode, kwargs
+
+
+def test_resolve_casts_enum_omitted_defaults_and_json_roundtrip():
+  # Omitted default overridden as a new attribute (simulating CLI override).
+  cfg = konfig.ConfigDict({
+      "__qualname__": f"{__name__}:_EnumHolder",
+  })
+  with cfg.ignore_type():
+    cfg.mode = "bar"
+    cfg.opt_mode = "bar"
+    cfg.annotated_mode = "bar"
+    cfg.level = 2
+
+  resolved = konfig.resolve(cfg)
+  assert resolved.mode is _TestMode.BAR
+  assert resolved.opt_mode is _TestMode.BAR
+  assert resolved.annotated_mode is _TestMode.BAR
+  assert resolved.level is _TestLevel.HIGH
+
+  # JSON serialization converts StrEnum/IntEnum to plain primitives; reload must
+  # restore the exact Enum instances for keyword, positional, and partial args.
+  explicit_cfg = konfig.ConfigDict({
+      "__qualname__": f"{__name__}:_EnumHolder",
+      "mode": _TestMode.BAR,
+      "opt_mode": _TestMode.FOO,
+      "level": _TestLevel.HIGH,
+  })
+  reloaded = konfig.resolve(json.loads(explicit_cfg.to_json()))
+  assert reloaded.mode is _TestMode.BAR
+  assert reloaded.opt_mode is _TestMode.FOO
+  assert reloaded.level is _TestLevel.HIGH
+
+  pos_cfg = konfig.ConfigDict({
+      "__qualname__": f"{__name__}:_fn_with_default_only",
+      "0": _TestMode.BAR,
+      "1": _TestLevel.HIGH,
+  })
+  pos_reloaded = konfig.resolve(json.loads(pos_cfg.to_json()))
+  assert pos_reloaded == (_TestMode.BAR, _TestLevel.HIGH)
+  assert pos_reloaded[0] is _TestMode.BAR
+  assert pos_reloaded[1] is _TestLevel.HIGH
+
+  partial_cfg = konfig.ConfigDict({
+      "__qualname__": "functools:partial",
+      "0": {"__const__": f"{__name__}:_EnumHolder"},
+      "mode": _TestMode.BAR,
+      "excluded": "bar",
+  })
+  partial_reloaded = konfig.resolve(json.loads(partial_cfg.to_json()))()
+  assert partial_reloaded.mode is _TestMode.BAR
+  assert isinstance(partial_reloaded.excluded, str)
+  assert not isinstance(partial_reloaded.excluded, enum.Enum)
+  assert partial_reloaded.excluded == "bar"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_type"),
+    [
+        ("mode_or_str", "custom_string", str),
+        ("mode_or_literal", "auto", str),
+        ("level_or_float", 10, int),
+        ("ambiguous", "foo", str),
+        ("plain", "alpha", str),
+        ("excluded", "bar", str),
+    ],
+)
+def test_resolve_enum_non_coercion_fields(field, value, expected_type):
+  cfg = konfig.ConfigDict({
+      "__qualname__": f"{__name__}:_EnumHolder",
+      field: value,
+  })
+  resolved = konfig.resolve(cfg)
+  actual = getattr(resolved, field)
+  assert isinstance(actual, expected_type)
+  assert not isinstance(actual, enum.Enum)
+  assert actual == value
+
+
+def test_resolve_enum_non_coercion_special_inputs():
+  resolved = konfig.resolve(
+      konfig.ConfigDict({
+          "__qualname__": f"{__name__}:_EnumHolder",
+          "level": True,
+          "mode": _OtherMode.FOO,
+      })
+  )
+  assert isinstance(resolved.level, bool) and resolved.level
+  assert resolved.mode is _OtherMode.FOO
+
+  pos_mode, extra_kw = konfig.resolve(
+      konfig.ConfigDict({
+          "__qualname__": f"{__name__}:_fn_posonly_and_kwargs",
+          "0": "bar",
+          "mode": "custom_kwarg",
+      })
+  )
+  assert pos_mode is _TestMode.BAR
+  assert extra_kw == {"mode": "custom_kwarg"}
+
+
+def test_resolve_invalid_enum_raises():
+  bad_cfg = konfig.ConfigDict({
+      "__qualname__": f"{__name__}:_EnumHolder",
+      "mode": "not_a_mode",
+  })
+  with pytest.raises(ValueError, match="not_a_mode"):
+    konfig.resolve(bad_cfg)

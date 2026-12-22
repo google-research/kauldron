@@ -38,7 +38,13 @@ if typing.TYPE_CHECKING:
   Shape = tuple[int, ...]
 else:
 
-  class Shape(tuple):
+  class _ShapeMeta(type):
+    """Metaclass so runtime isinstance checks treat plain tuples as Shape."""
+
+    def __instancecheck__(cls, instance: Any) -> bool:
+      return isinstance(instance, tuple)
+
+  class Shape(tuple, metaclass=_ShapeMeta):
     """Helper to construct concrete shape tuples from shape-specs.
 
     Example:

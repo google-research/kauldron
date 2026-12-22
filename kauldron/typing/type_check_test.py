@@ -172,3 +172,15 @@ def test_set_shape_with_sequence_single():
 def test_set_shape_with_sequence_multiple():
   type_check.set_shape("H W", [224, 224])
   assert Shape("H W") == (224, 224)  # pyrefly: ignore[bad-argument-type]
+
+
+def test_shape_annotation_accepts_tuple():
+  @typechecked
+  def _foo(shape: Shape, opt_shape: Shape | None = None) -> Shape:
+    return opt_shape if opt_shape is not None else shape
+
+  assert _foo((2, 8, 8)) == (2, 8, 8)
+  assert _foo((2, 8), (4, 3)) == (4, 3)
+
+  with pytest.raises(TypeCheckError):
+    _foo([2, 8])  # pyrefly: ignore[bad-argument-type]
